@@ -349,17 +349,46 @@ impl<'a> A11ySubtreeBuilder<'a> {
         let pushed = self.nodes.push_leaf(id, node);
         #[cfg(debug_assertions)]
         if pushed {
-            self.nodes.record_node_info(
-                id,
-                debug::NodeDebugInfo {
-                    synthetic: true,
-                    view: self.creator.view,
-                    element_id: self.creator.element_id.clone(),
-                    source_location: self.creator.source_location,
-                },
-            );
+            self.record_synthetic_node(id);
         }
         pushed
+    }
+
+    /// Append a synthetic node without making it a child of this element's
+    /// node, for deeper levels of a synthetic subtree. Its parent must list
+    /// it in its own children.
+    ///
+    /// Returns `false` if a node with this id is already present in the tree,
+    /// in which case the node is discarded.
+    pub fn push_descendant(&mut self, id: NodeId, node: accesskit::Node) -> bool {
+        if !self.nodes.can_push(id) {
+            return false;
+        }
+        self.nodes.all_nodes.push((id, node));
+        #[cfg(debug_assertions)]
+        self.record_synthetic_node(id);
+        true
+    }
+
+    #[cfg(debug_assertions)]
+    fn record_synthetic_node(&mut self, id: NodeId) {
+        self.nodes.record_node_info(
+            id,
+            debug::NodeDebugInfo {
+                synthetic: true,
+                view: self.creator.view,
+                element_id: self.creator.element_id.clone(),
+                source_location: self.creator.source_location,
+            },
+        );
+    }
+
+    /// Report the synthetic node `id` as focused in place of this element,
+    /// when this element is the active descendant.
+    pub fn set_active_descendant(&mut self, id: NodeId) {
+        if self.nodes.active_descendant == Some(self.parent_id) {
+            self.nodes.active_descendant = Some(id);
+        }
     }
 
     /// A mutable reference to the parent node.
@@ -639,7 +668,7 @@ impl A11yNodeBuilder {
 mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
-    use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
+    use super::{A11y, A11yNodeBuilder, A11ySubtreeBuilder, ROOT_NODE_ID};
     use crate::FocusId;
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
@@ -762,6 +791,51 @@ mod tests {
 
         let update = builder.finalize();
         assert_eq!(update.focus, ROOT_NODE_ID);
+    }
+
+    #[test]
+    fn synthetic_descendants_nest_and_take_focus() {
+        // Without the element being the active descendant, the claim is ignored.
+        for element_is_active_descendant in [false, true] {
+            let mut builder = new_builder();
+            let container = NodeId(1);
+            let element = NodeId(2);
+
+            assert!(builder.push(container, test_node()));
+            builder.set_focus(container);
+            assert!(builder.push(element, test_node()));
+            if element_is_active_descendant {
+                builder.set_active_descendant(element);
+            }
+
+            let mut subtree = A11ySubtreeBuilder::new(element, &mut builder);
+            let list = subtree.synthetic_node_id("list");
+            let item = subtree.synthetic_node_id("item");
+            let mut list_node = test_node();
+            list_node.push_child(item);
+            assert!(subtree.push_descendant(item, test_node()));
+            assert!(subtree.push_child(list, list_node));
+            subtree.set_active_descendant(item);
+
+            builder.pop(); // element
+            builder.pop(); // container
+            let update = builder.finalize();
+
+            // Only the list is the element's own child.
+            let children = |id| {
+                let (_, node) = update.nodes.iter().find(|(node, _)| *node == id).unwrap();
+                node.children().to_vec()
+            };
+            assert_eq!(children(element), [list]);
+            assert_eq!(children(list), [item]);
+            assert_eq!(children(item), []);
+            let expected = if element_is_active_descendant {
+                item
+            } else {
+                container
+            };
+            assert_eq!(update.focus, expected);
+        }
     }
 
     #[test]
